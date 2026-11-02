@@ -1,5 +1,9 @@
 local M = {}
 
+-- Private OSC code for events from nu. Must match `nu/config.nu`.
+local OSC_CODE = 5150
+local OSC_PREFIX = '\27]' .. OSC_CODE .. ';'
+
 --- @class nushell.Session
 --- @field buf integer Terminal buffer attached to the nushell pty.
 --- @field job integer Job ID of the nushell process.
@@ -24,6 +28,56 @@ local function command()
     '--env-config',
     vim.fs.joinpath(root, 'nu', 'env.nu'),
   }
+end
+
+--- Decode an event from a `TermRequest` sequence and fire it.
+--- @param sequence string
+local function handle_osc(sequence)
+  if sequence:sub(1, #OSC_PREFIX) ~= OSC_PREFIX then
+    return
+  end
+
+  local ok, msg = pcall(function()
+    return vim.mpack.decode(vim.base64.decode(sequence:sub(#OSC_PREFIX + 1)))
+  end)
+
+  if not ok or type(msg) ~= 'table' or type(msg.event) ~= 'string' then
+    vim.notify('nushell: malformed event from nu', vim.log.levels.WARN)
+    return
+  end
+
+  local data = msg.data
+  if data == vim.NIL then
+    data = nil
+  end
+
+  -- Run handlers outside the terminal's `TermRequest` processing.
+  vim.schedule(function()
+    vim.api.nvim_exec_autocmds('User', {
+      pattern = 'Nushell:' .. msg.event,
+      data = data,
+      modeline = false,
+    })
+  end)
+end
+
+--- Subscribe to an event sent by `neoshell notify <event> [data]` in nu.
+--- Sugar over a `User` autocmd with pattern `Nushell:<event>`.
+--- @param event string
+--- @param fn fun(data: any)
+--- @return fun() unsubscribe
+function M.on(event, fn)
+  local id = vim.api.nvim_create_autocmd('User', {
+    pattern = 'Nushell:' .. event,
+    desc = 'nushell event: ' .. event,
+    callback = function(args)
+      fn(args.data)
+    end,
+  })
+
+  return function()
+    pcall(vim.api.nvim_del_autocmd, id)
+  end
 end
 
 --- Whether the nushell session is running.
@@ -64,6 +118,14 @@ function M.start(opts)
     vim.api.nvim_buf_delete(buf, { force = true })
     error('nushell: failed to start nu (jobstart returned ' .. job .. ')')
   end
+
+  vim.api.nvim_create_autocmd('TermRequest', {
+    buffer = buf,
+    desc = 'nushell: receive events from nu',
+    callback = function(args)
+      handle_osc(args.data.sequence)
+    end,
+  })
 
   session = { buf = buf, job = job }
   return session
