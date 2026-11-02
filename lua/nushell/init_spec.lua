@@ -243,20 +243,18 @@ describe('nushell', function()
       assert.are.equal(1, calls)
     end)
 
-    it('rejects payloads too large for the terminal', function()
-      local session = start_neoshell()
-      local calls = 0
-      on('big', function()
-        calls = calls + 1
+    it('delivers payloads too large for the terminal emulator', function()
+      local got
+      on('big', function(data)
+        got = data
       end)
 
-      send(session, "neoshell notify big ('' | fill -c x -w 200000)")
+      send(start_neoshell(), "neoshell notify big ('' | fill -c x -w 500000)")
 
       assert.is_true(vim.wait(5000, function()
-        return buf_text(session.buf):match('payload too large') ~= nil
+        return got ~= nil
       end))
-      vim.wait(100)
-      assert.are.equal(0, calls)
+      assert.are.equal(500000, #got)
     end)
 
     it('hides `neoshell` commands from interactive use', function()
@@ -305,7 +303,10 @@ describe('nushell', function()
       local result = run('[[a]; [1]]', { render = 80 })
 
       assert.are.equal(0, result.exit_code)
-      assert.matches('│ a │', result.output)
+      assert.matches(
+        '│ a │',
+        require('nushell.ansi').strip(result.output)
+      )
     end)
 
     it('returns no output by default', function()
@@ -327,6 +328,14 @@ describe('nushell', function()
 
       assert.are.equal('printed\nexternal', result.terminal)
       assert.are.equal('5', result.output)
+    end)
+
+    it('keeps colors', function()
+      local result =
+        run('print $"(ansi red)red(ansi reset)"; [[a]; [1]]', { render = 80 })
+
+      assert.are.equal('\27[31mred\27[0m', result.terminal)
+      assert.matches('\27%[', result.output)
     end)
 
     it('reports errors', function()

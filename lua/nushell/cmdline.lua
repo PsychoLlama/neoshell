@@ -1,6 +1,8 @@
 --- Run nushell from the command line: `:<nu code><CR>` runs the code in the
 --- session and echoes the result. `::<ex command>` runs a regular ex
 --- command.
+local ansi = require('nushell.ansi')
+
 local M = {}
 
 --- @class nushell.cmdline.Opts
@@ -33,14 +35,21 @@ function M.exec(line)
       local failed = result.exit_code ~= 0
       local parts = vim.tbl_filter(function(part)
         return part ~= nil and part ~= ''
-      end, { result.terminal, result.output and vim.trim(result.output) })
+      end, {
+        result.terminal,
+        result.output and result.output:gsub('%s+$', ''),
+      })
 
       if #parts > 0 then
-        vim.api.nvim_echo(
-          { { table.concat(parts, '\n') } },
-          true,
-          { err = failed }
-        )
+        local chunks = ansi.to_chunks(table.concat(parts, '\n'))
+        if failed then
+          -- nu colors its own errors. Keep uncolored text plain, like the
+          -- terminal shows it, instead of the `ErrorMsg` default.
+          for _, chunk in ipairs(chunks) do
+            chunk[2] = chunk[2] or 'Normal'
+          end
+        end
+        vim.api.nvim_echo(chunks, true, { err = failed })
       elseif failed then
         vim.api.nvim_echo({
           { ('nushell: exit code %d'):format(result.exit_code) },

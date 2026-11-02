@@ -1,3 +1,5 @@
+local ansi = require('nushell.ansi')
+
 local M = {}
 
 -- Private OSC code for events from nu. Must match `nu/config.nu`.
@@ -14,6 +16,7 @@ local REQUEST_KEY = '\u{E000}'
 --- @field idle boolean Whether nu is sitting at a prompt.
 --- @field queue nushell.Request[] Requests waiting to be sent.
 --- @field active? nushell.Request The request nu is running.
+--- @field pending string Unparsed end of nu's output (a split event).
 
 --- @class nushell.RunOpts
 --- @field render? integer Render the result as text at this width.
@@ -25,14 +28,17 @@ local REQUEST_KEY = '\u{E000}'
 --- @field output? string Rendered result, if `render` was set and the
 --- code produced a value.
 --- @field terminal? string What the request printed to the terminal
---- (`print`, external commands, errors), as plain text.
+--- (`print`, external commands, errors).
+---
+--- Text fields keep nu's ANSI colors. See `require('nushell.ansi')` to
+--- strip them or turn them into highlight chunks.
 
 --- @class nushell.Request
 --- @field id integer
 --- @field code string
 --- @field opts nushell.RunOpts
 --- @field output? string
---- @field start_row? integer Terminal row where the request started.
+--- @field captured? string[] Terminal output since nu started running it.
 
 --- @class nushell.StartOpts
 --- @field env? table<string, string> Extra environment variables for nu.
@@ -92,100 +98,44 @@ local function pump(s)
   vim.fn.chansend(s.job, REQUEST_KEY)
 end
 
---- Terminal text between two rows (1-indexed, exclusive), or `nil` if
---- empty or scrolled out of the buffer.
---- @param buf integer
---- @param from integer
---- @param to integer
---- @return string?
-local function terminal_text(buf, from, to)
-  if from <= 0 or to <= from + 1 then
-    return nil
-  end
-  local lines = vim.api.nvim_buf_get_lines(buf, from, to - 1, false)
-  local text = vim.trim(table.concat(lines, '\n'))
-  return text ~= '' and text or nil
-end
-
---- Call `fn` once the terminal buffer has caught up with nu's output.
----
---- Terminal buffers refresh on a timer, so lines printed just before an
---- event may not be in the buffer yet. nu redraws its prompt right after
---- the `prompt` event, so the next buffer change includes everything
---- before it. Gives up waiting after 200ms.
---- @param buf integer
---- @param fn fun()
-local function after_refresh(buf, fn)
-  local tick = vim.api.nvim_buf_get_changedtick(buf)
-  local deadline = vim.uv.now() + 200
-  local timer = assert(vim.uv.new_timer())
-  timer:start(
-    0,
-    5,
-    vim.schedule_wrap(function()
-      if timer:is_closing() then
-        return
-      end
-      local changed = not vim.api.nvim_buf_is_valid(buf)
-        or vim.api.nvim_buf_get_changedtick(buf) ~= tick
-      if changed or vim.uv.now() >= deadline then
-        timer:close()
-        if vim.api.nvim_buf_is_valid(buf) then
-          fn()
-        end
-      end
-    end)
-  )
-end
-
 --- Track the session's lifecycle from its own events.
 --- @param s nushell.Session
 --- @param event string
 --- @param data any
---- @param row integer Terminal cursor row when the event arrived.
-local function track(s, event, data, row)
+local function track(s, event, data)
   if event == 'exec' then
     s.idle = false
     if s.active then
-      s.active.start_row = row
+      s.active.captured = {}
     end
   elseif event == 'prompt' then
     s.idle = true
     local request = s.active
-    if not request then
-      pump(s)
-      return
-    end
-
-    -- Keep `active` set until the result is in, so the next request can't
-    -- start (and finish) first.
-    after_refresh(s.buf, function()
+    if request then
       s.active = nil
+      local terminal = ansi
+        .sanitize(table.concat(request.captured or {}))
+        :gsub('^\n+', '')
+        :gsub('%s+$', '')
       finish(request, {
         id = request.id,
         exit_code = data.exit_code,
         output = request.output,
-        terminal = request.start_row
-          and terminal_text(s.buf, request.start_row, row),
+        terminal = terminal ~= '' and terminal or nil,
       })
-      pump(s)
-    end)
+    end
+    pump(s)
   elseif event == 'output' and s.active and data.id == s.active.id then
     s.active.output = data.text
   end
 end
 
---- Decode an event from a `TermRequest` sequence and fire it.
+--- Decode an event and fire it.
 --- @param s nushell.Session
---- @param sequence string
---- @param row integer
-local function handle_osc(s, sequence, row)
-  if sequence:sub(1, #OSC_PREFIX) ~= OSC_PREFIX then
-    return
-  end
-
+--- @param payload string Base64 msgpack from the OSC sequence.
+local function handle_event(s, payload)
   local ok, msg = pcall(function()
-    return vim.mpack.decode(vim.base64.decode(sequence:sub(#OSC_PREFIX + 1)))
+    return vim.mpack.decode(vim.base64.decode(payload))
   end)
 
   if not ok or type(msg) ~= 'table' or type(msg.event) ~= 'string' then
@@ -198,9 +148,8 @@ local function handle_osc(s, sequence, row)
     data = nil
   end
 
-  track(s, msg.event, data, row)
+  track(s, msg.event, data)
 
-  -- Run handlers outside the terminal's `TermRequest` processing.
   vim.schedule(function()
     vim.api.nvim_exec_autocmds('User', {
       pattern = 'Nushell:' .. msg.event,
@@ -208,6 +157,49 @@ local function handle_osc(s, sequence, row)
       modeline = false,
     })
   end)
+end
+
+--- Feed a chunk of nu's raw terminal output: pull out events, and capture
+--- everything else for the active request.
+---
+--- This reads the pty stream directly instead of the terminal buffer
+--- (which refreshes on a timer and drops colors) or `TermRequest` (which
+--- drops OSC sequences over ~133KB).
+--- @param s nushell.Session
+--- @param chunk string
+local function feed(s, chunk)
+  local text = s.pending .. chunk
+  s.pending = ''
+  local pos = 1
+
+  local function capture(stop)
+    if s.active and s.active.captured and stop >= pos then
+      table.insert(s.active.captured, text:sub(pos, stop))
+    end
+  end
+
+  while true do
+    local start = text:find(OSC_PREFIX, pos, true)
+    local stop = start and text:find('\7', start, true)
+
+    if not stop then
+      -- Hold back an event (or the start of one) split across chunks.
+      local hold = start or #text + 1
+      for i = math.max(pos, #text - #OSC_PREFIX + 2), #text do
+        if OSC_PREFIX:sub(1, #text - i + 1) == text:sub(i) then
+          hold = math.min(hold, i)
+          break
+        end
+      end
+      capture(hold - 1)
+      s.pending = text:sub(hold)
+      return
+    end
+
+    capture(start - 1)
+    handle_event(s, text:sub(start + #OSC_PREFIX, stop - 1))
+    pos = stop + 1
+  end
 end
 
 --- Subscribe to an event sent by `neoshell notify <event> [data]` in nu.
@@ -258,6 +250,11 @@ function M.start(opts)
     return vim.fn.jobstart(command(), {
       term = true,
       env = vim.tbl_extend('force', opts.env or {}, { NEOSHELL_DIR = dir }),
+      on_stdout = function(_, data)
+        if s then
+          feed(s, table.concat(data, '\n'))
+        end
+      end,
       on_exit = function()
         session = nil
         local pending = s and s.queue or {}
@@ -283,15 +280,14 @@ function M.start(opts)
     error('nushell: failed to start nu (jobstart returned ' .. job .. ')')
   end
 
-  s = { buf = buf, job = job, dir = dir, idle = false, queue = {} }
-
-  vim.api.nvim_create_autocmd('TermRequest', {
-    buffer = buf,
-    desc = 'nushell: receive events from nu',
-    callback = function(args)
-      handle_osc(s, args.data.sequence, args.data.cursor[1])
-    end,
-  })
+  s = {
+    buf = buf,
+    job = job,
+    dir = dir,
+    idle = false,
+    queue = {},
+    pending = '',
+  }
 
   session = s
   return session
