@@ -35,6 +35,27 @@ local function send(session, line)
   vim.fn.chansend(session.job, line .. '\r')
 end
 
+--- Run code in the (isolated) session and wait for the result.
+--- @param code string
+--- @param opts? nushell.RunOpts
+--- @return nushell.Result
+local function run(code, opts)
+  start()
+  local result
+  nushell.run(
+    code,
+    vim.tbl_extend('force', opts or {}, {
+      on_done = function(r)
+        result = r
+      end,
+    })
+  )
+  assert.is_true(vim.wait(10000, function()
+    return result ~= nil
+  end))
+  return result
+end
+
 --- Start a session with the `neoshell` overlay active under `zero`.
 local function start_neoshell()
   local session = start_ready()
@@ -258,6 +279,99 @@ describe('nushell', function()
       assert.is_true(vim.wait(5000, function()
         return buf_text(session.buf):match('\nkept=1%-2') ~= nil
       end))
+    end)
+  end)
+
+  describe('run', function()
+    it('waits for the first prompt', function()
+      start()
+      local results = {}
+      for i = 1, 3 do
+        nushell.run(tostring(i), {
+          render = 80,
+          on_done = function(r)
+            table.insert(results, r.output)
+          end,
+        })
+      end
+
+      assert.is_true(vim.wait(10000, function()
+        return #results == 3
+      end))
+      assert.are.same({ '1', '2', '3' }, results)
+    end)
+
+    it('renders the result when asked', function()
+      local result = run('[[a]; [1]]', { render = 80 })
+
+      assert.are.equal(0, result.exit_code)
+      assert.matches('│ a │', result.output)
+    end)
+
+    it('returns no output by default', function()
+      local result = run('"hidden"')
+
+      assert.are.equal(0, result.exit_code)
+      assert.is_nil(result.output)
+    end)
+
+    it('keeps state between requests', function()
+      run('let x = 41; $env.Y = 1; def z [] { 2 }; cd /')
+
+      local result = run('$"($x + $env.Y + (z))-(pwd)"', { render = 80 })
+      assert.are.equal('44-/', result.output)
+    end)
+
+    it('captures what the code printed to the terminal', function()
+      local result = run('print printed; ^echo external; 5', { render = 80 })
+
+      assert.are.equal('printed\nexternal', result.terminal)
+      assert.are.equal('5', result.output)
+    end)
+
+    it('reports errors', function()
+      local result = run('error make {msg: boom}', { render = 80 })
+
+      assert.are.equal(1, result.exit_code)
+      assert.is_nil(result.output)
+      assert.matches('boom', result.terminal)
+    end)
+
+    it('finishes requests that fail to parse', function()
+      local result = run('this is not ( valid')
+
+      assert.are.equal(1, result.exit_code)
+      assert.matches('Unclosed delimiter', result.terminal)
+    end)
+
+    it('leaves a half-typed interactive line alone', function()
+      local session = start_ready()
+      vim.fn.chansend(session.job, 'print -n "half"')
+
+      run('let unrelated = 1')
+      vim.fn.chansend(session.job, '; print -n "-typed"\r')
+
+      assert.is_true(vim.wait(5000, function()
+        return buf_text(session.buf):match('\nhalf%-typed') ~= nil
+      end))
+    end)
+
+    it('finishes pending requests when the session exits', function()
+      local session = start_ready()
+      local result
+      send(session, 'sleep 10sec')
+      vim.wait(200)
+      nushell.run('1', {
+        on_done = function(r)
+          result = r
+        end,
+      })
+      nushell.stop()
+
+      assert.is_true(vim.wait(5000, function()
+        return result ~= nil
+      end))
+      assert.is_nil(result.exit_code)
     end)
   end)
 end)

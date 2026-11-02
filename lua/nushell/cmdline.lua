@@ -1,0 +1,120 @@
+--- Run nushell from the command line: `:<nu code><CR>` runs the code in the
+--- session and echoes the result. `::<ex command>` runs a regular ex
+--- command.
+local M = {}
+
+--- @class nushell.cmdline.Opts
+--- @field key? string Normal-mode key that opens the nushell cmdline.
+--- Defaults to `:`.
+
+--- @class nushell.cmdline.State
+--- @field key string
+--- @field augroup integer
+
+--- @type nushell.cmdline.State?
+local state = nil
+
+-- Set when the user types the key, so only interactive cmdlines are
+-- hijacked. Mappings that use `:` (with `noremap`, the default for
+-- `vim.keymap.set`) bypass the key mapping and run as ex commands.
+local pending = false
+
+--- Run a line of nushell and echo what it printed and returned.
+--- @param line string
+function M.exec(line)
+  require('nushell').run(line, {
+    render = vim.o.columns,
+    on_done = function(result)
+      if result.exit_code == nil then
+        vim.notify('nushell: session exited', vim.log.levels.ERROR)
+        return
+      end
+
+      local failed = result.exit_code ~= 0
+      local parts = vim.tbl_filter(function(part)
+        return part ~= nil and part ~= ''
+      end, { result.terminal, result.output and vim.trim(result.output) })
+
+      if #parts > 0 then
+        vim.api.nvim_echo(
+          { { table.concat(parts, '\n') } },
+          true,
+          { err = failed }
+        )
+      elseif failed then
+        vim.api.nvim_echo({
+          { ('nushell: exit code %d'):format(result.exit_code) },
+        }, true, { err = true })
+      end
+    end,
+  })
+end
+
+--- Whether the cmdline integration is enabled.
+--- @return boolean
+function M.is_enabled()
+  return state ~= nil
+end
+
+--- Route interactive `:` cmdlines to nushell.
+--- @param opts? nushell.cmdline.Opts
+function M.enable(opts)
+  M.disable()
+  opts = opts or {}
+  local key = opts.key or ':'
+  local augroup = vim.api.nvim_create_augroup('nushell.cmdline', {})
+
+  vim.keymap.set('n', key, function()
+    pending = true
+    return ':'
+  end, { expr = true, desc = 'nushell: command line' })
+
+  vim.api.nvim_create_autocmd('CmdlineLeavePre', {
+    group = augroup,
+    pattern = ':',
+    callback = function()
+      local line = vim.fn.getcmdline()
+      if pending and line:sub(1, 1) == ':' then
+        pending = false
+        vim.fn.setcmdline(line:sub(2))
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd('CmdlineLeave', {
+    group = augroup,
+    pattern = ':',
+    callback = function()
+      if not pending then
+        return
+      end
+      pending = false
+
+      if vim.v.char ~= '\r' and vim.v.char ~= '\n' then
+        return
+      end
+
+      local line = vim.fn.getcmdline()
+      -- `vim.v.event` is a copy; abort through Vimscript.
+      vim.cmd('let v:event.abort = v:true')
+      if vim.trim(line) ~= '' then
+        M.exec(line)
+      end
+    end,
+  })
+
+  state = { key = key, augroup = augroup }
+end
+
+--- Restore the regular command line.
+function M.disable()
+  if not state then
+    return
+  end
+  pcall(vim.keymap.del, 'n', state.key)
+  vim.api.nvim_del_augroup_by_id(state.augroup)
+  state = nil
+  pending = false
+end
+
+return M

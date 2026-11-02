@@ -2,10 +2,14 @@
 
 $env.config.show_banner = false
 
-# Commands for talking to Neovim, hidden from interactive use. API calls
+# Commands for talking to Neovim, hidden from interactive use. To use them,
 # activate it with `overlay use neoshell; overlay use zero` (re-raising
-# `zero` so state they define stays in the user's overlay) and hide it again
+# `zero` so state you define stays in the user's overlay) and hide it again
 # afterwards.
+#
+# Anything set on `$env` while the overlay is active belongs to it and
+# vanishes when it's hidden, which is why the `config` changes below are
+# kept explicitly.
 overlay new neoshell
 
 # Must match `OSC_CODE` in `lua/nushell/init.lua`.
@@ -40,4 +44,44 @@ def "neoshell notify" [
   print -n $"\e]($OSC_CODE);($payload)\u{7}"
 }
 
-overlay hide neoshell
+# Lifecycle events, so Neovim knows when the shell is idle (safe to send a
+# request) and when a request finished.
+$env.config.hooks.pre_execution ++= [{|| neoshell notify exec }]
+$env.config.hooks.pre_prompt ++= [
+  {||
+    neoshell notify prompt {exit_code: $env.LAST_EXIT_CODE}
+    $env.NEOSHELL_REQUEST = null
+  }
+]
+
+# During a request, values aren't displayed in the terminal. If the request
+# asked for it, they're rendered and sent back instead.
+$env.config.hooks.display_output = {||
+  let value = $in
+  let request = $env.NEOSHELL_REQUEST?
+
+  if $request == null {
+    $value | table
+  } else if $value != null and $request.render? != null {
+    let text = $value | table --expand --width $request.render | into string | ansi strip
+    neoshell notify output {id: $request.id, text: $text}
+  }
+}
+
+# Neovim triggers API requests by sending U+E000 (private use, never typed),
+# which runs the request file in the REPL's own engine state. That keeps
+# `let`/`def`/`$env` changes and leaves a half-typed line alone.
+$env.config.keybindings ++= [
+  {
+    name: neoshell_request
+    modifier: none
+    keycode: char_ue000
+    mode: [emacs vi_insert vi_normal]
+    event: {
+      send: executehostcommand
+      cmd: $"source ($env.NEOSHELL_DIR | path join request.nu | to nuon)"
+    }
+  }
+]
+
+overlay hide --keep-env [config] neoshell
