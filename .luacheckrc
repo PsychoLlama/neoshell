@@ -12,5 +12,7 @@ read_globals = {
   'assert',
   'before_each',
   'after_each',
+  'setup',
+  'teardown',
   'pending',
 }
