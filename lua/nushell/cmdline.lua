@@ -12,6 +12,7 @@ local M = {}
 --- @class nushell.cmdline.State
 --- @field key string
 --- @field augroup integer
+--- @field unsubscribe fun()
 
 --- @type nushell.cmdline.State?
 local state = nil
@@ -21,10 +22,25 @@ local state = nil
 -- `vim.keymap.set`) bypass the key mapping and run as ex commands.
 local pending = false
 
+-- Prepended to cmdline code to raise the vim-style commands (`q`, `e`).
+-- `--reload` is needed for them to resolve below it (see `nu/config.nu`).
+-- Re-raising `zero` keeps new definitions in the user's overlay. nu hides
+-- the overlay again before the next prompt.
+local PRELUDE = 'overlay use --reload neoshell-cmdline; overlay use zero\n'
+
+--- Run an `nvim_cmd()` dict sent by `neoshell ex`.
+--- @param cmd vim.api.keyset.cmd
+local function run_ex(cmd)
+  local ok, err = pcall(vim.api.nvim_cmd, cmd, {})
+  if not ok then
+    vim.api.nvim_echo({ { tostring(err) } }, true, { err = true })
+  end
+end
+
 --- Run a line of nushell and echo what it printed and returned.
 --- @param line string
 function M.exec(line)
-  require('nushell').run(line, {
+  require('nushell').run(PRELUDE .. line, {
     render = vim.o.columns,
     on_done = function(result)
       if result.exit_code == nil then
@@ -112,7 +128,11 @@ function M.enable(opts)
     end,
   })
 
-  state = { key = key, augroup = augroup }
+  state = {
+    key = key,
+    augroup = augroup,
+    unsubscribe = require('nushell').on('ex', run_ex),
+  }
 end
 
 --- Restore the regular command line.
@@ -122,6 +142,7 @@ function M.disable()
   end
   pcall(vim.keymap.del, 'n', state.key)
   vim.api.nvim_del_augroup_by_id(state.augroup)
+  state.unsubscribe()
   state = nil
   pending = false
 end

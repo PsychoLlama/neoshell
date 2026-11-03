@@ -118,6 +118,49 @@ describe('nushell.cmdline', function()
     assert.is_nil(messages():find('cancelled\n', 1, true))
   end)
 
+  it('quits the window with `q`', function()
+    lua('vim.cmd.split()')
+    feed(':q<CR>')
+
+    assert.is_true(vim.wait(5000, function()
+      return lua('return vim.fn.winnr("$")') == 1
+    end))
+  end)
+
+  it("edits a file relative to nu's directory with `e`", function()
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, 'p')
+    feed((':cd %s<CR>'):format(dir))
+    feed(':e "a b.txt"<CR>')
+
+    assert.is_true(vim.wait(5000, function()
+      return lua('return vim.api.nvim_buf_get_name(0)')
+        == vim.fs.joinpath(vim.uv.fs_realpath(dir), 'a b.txt')
+    end))
+    vim.fn.delete(dir, 'rf')
+  end)
+
+  it('hides the vim-style commands outside the cmdline', function()
+    -- An error must not leave the overlay raised.
+    lua('vim.cmd.split()')
+    feed(':error make {msg: "cmdline-boom"}<CR>')
+    assert.is_true(wait_for_message('cmdline-boom'))
+
+    lua([[
+      require('nushell').run('q', {
+        on_done = function(result)
+          vim.g.exit_code = result.exit_code
+        end,
+      })
+    ]])
+
+    assert.is_true(vim.wait(5000, function()
+      return lua('return vim.g.exit_code') ~= nil
+    end))
+    assert.are_not.equal(0, lua('return vim.g.exit_code'))
+    assert.are.equal(2, lua('return vim.fn.winnr("$")'))
+  end)
+
   it('restores the regular cmdline when disabled', function()
     lua([[require('nushell.cmdline').disable()]])
     feed(':let g:ex_ran += ["after-disable"]<CR>')
