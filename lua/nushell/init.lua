@@ -20,6 +20,8 @@ local REQUEST_KEY = '\u{E000}'
 
 --- @class nushell.RunOpts
 --- @field render? integer Render the result as text at this width.
+--- @field value? boolean Send the result back as data. It travels as
+--- msgpack, so it must be serializable (no closures).
 --- @field on_done? fun(result: nushell.Result)
 
 --- @class nushell.Result
@@ -27,6 +29,8 @@ local REQUEST_KEY = '\u{E000}'
 --- @field exit_code? integer `nil` if the session exited mid-request.
 --- @field output? string Rendered result, if `render` was set and the
 --- code produced a value.
+--- @field value? any The result as data, if `value` was set and the code
+--- produced a value.
 --- @field terminal? string What the request printed to the terminal
 --- (`print`, external commands, errors).
 ---
@@ -38,6 +42,7 @@ local REQUEST_KEY = '\u{E000}'
 --- @field code string
 --- @field opts nushell.RunOpts
 --- @field output? string
+--- @field value? any
 --- @field captured? string[] Terminal output since nu started running it.
 
 --- @class nushell.StartOpts
@@ -83,9 +88,10 @@ local function pump(s)
 
   local request = table.remove(s.queue, 1)
   -- The newline moves output off the prompt row, so it can be captured.
-  local header = ('$env.NEOSHELL_REQUEST = {id: %d, render: %s}; print ""\n'):format(
+  local header = ('$env.NEOSHELL_REQUEST = {id: %d, render: %s, value: %s}; print ""\n'):format(
     request.id,
-    request.opts.render and tostring(request.opts.render) or 'null'
+    request.opts.render and tostring(request.opts.render) or 'null',
+    tostring(request.opts.value == true)
   )
 
   vim.fn.writefile(
@@ -121,12 +127,14 @@ local function track(s, event, data)
         id = request.id,
         exit_code = data.exit_code,
         output = request.output,
+        value = request.value,
         terminal = terminal ~= '' and terminal or nil,
       })
     end
     pump(s)
   elseif event == 'output' and s.active and data.id == s.active.id then
     s.active.output = data.text
+    s.active.value = data.value
   end
 end
 

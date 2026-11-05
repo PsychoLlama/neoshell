@@ -10,10 +10,12 @@ local home = vim.fn.tempname()
 
 local child
 
+--- @return any
 local function request(...)
   return vim.rpcrequest(child, ...)
 end
 
+--- @return any
 local function lua(code)
   return request('nvim_exec_lua', code, {})
 end
@@ -159,6 +161,32 @@ describe('nushell.cmdline', function()
     end))
     assert.are_not.equal(0, lua('return vim.g.exit_code'))
     assert.are.equal(2, lua('return vim.fn.winnr("$")'))
+  end)
+
+  it('completes with nu, including the vim-style commands', function()
+    --- @return nushell.cmdline.Completion[]
+    local function complete(line)
+      lua(([[
+        vim.g.completions = nil
+        require('nushell.cmdline').complete(%q, function(c)
+          vim.g.completions = c
+        end)
+      ]]):format(line))
+      assert.is_true(vim.wait(5000, function()
+        return lua('return vim.g.completions') ~= vim.NIL
+      end))
+      return lua('return vim.g.completions')
+    end
+
+    local quit = complete('qui')[1]
+    assert.are.equal('quit', quit.value)
+    assert.are.same({ start = 0, ['end'] = 3 }, quit.span)
+
+    -- Quotes in the line don't break out of the string literal.
+    local values = vim.tbl_map(function(c)
+      return c.value
+    end, complete("echo 'it''s'# | str le"))
+    assert.are.same({ 'str length' }, values)
   end)
 
   it('restores the regular cmdline when disabled', function()

@@ -5,6 +5,14 @@ local ansi = require('nushell.ansi')
 
 local M = {}
 
+--- @class nushell.cmdline.Completion
+--- @field value string Replacement text.
+--- @field span { start: integer, end: integer } 0-based byte range of
+--- `line` to replace, end-exclusive.
+--- @field kind? string e.g. `command`, `flag`, `file`, `directory`.
+--- @field description? string
+--- @field append_whitespace? boolean Whether nu would add a space after.
+
 --- @class nushell.cmdline.Opts
 --- @field key? string Normal-mode key that opens the nushell cmdline.
 --- Defaults to `:`.
@@ -73,6 +81,40 @@ function M.exec(line)
       end
     end,
   })
+end
+
+--- Quote a string as a nu raw string literal.
+--- @param text string
+--- @return string
+local function raw_string(text)
+  local hashes = '#'
+  while text:find("'" .. hashes, 1, true) do
+    hashes = hashes .. '#'
+  end
+  return ("r%s'%s'%s"):format(hashes, text, hashes)
+end
+
+--- Ask nu's own completer what it would offer at the end of `line`. Runs
+--- in the session, so it sees the user's definitions, directory, and the
+--- vim-style commands.
+--- @param line string
+--- @param on_done fun(completions: nushell.cmdline.Completion[])
+function M.complete(line, on_done)
+  require('nushell').run(
+    PRELUDE .. raw_string(line) .. ' | commandline complete --detailed',
+    {
+      value = true,
+      on_done = function(result)
+        on_done(result.value or {})
+      end,
+    }
+  )
+end
+
+--- Whether the cmdline being edited runs nushell.
+--- @return boolean
+function M.is_active()
+  return pending
 end
 
 --- Whether the cmdline integration is enabled.

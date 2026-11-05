@@ -30,16 +30,24 @@ $env.config.hooks.pre_prompt ++= [
 ]
 
 # During a request, values aren't displayed in the terminal. If the request
-# asked for it, they're rendered and sent back instead.
+# asked for it, they're sent back instead: rendered as text, as data, or
+# both.
 $env.config.hooks.display_output = {||
   let value = $in
   let request = $env.NEOSHELL_REQUEST?
 
   if $request == null {
     $value | table
-  } else if $value != null and $request.render? != null {
-    let text = $value | table --expand --width $request.render | into string
-    neoshell notify output {id: $request.id, text: $text}
+  } else if $value != null {
+    # Fields are left out rather than null, which Lua would see as `vim.NIL`.
+    mut reply = {id: $request.id}
+    if $request.render != null {
+      $reply.text = $value | table --expand --width $request.render | into string
+    }
+    if $request.value {
+      $reply.value = $value
+    }
+    neoshell notify output $reply
   }
 }
 

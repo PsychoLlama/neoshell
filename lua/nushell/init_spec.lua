@@ -309,6 +309,14 @@ describe('nushell', function()
       )
     end)
 
+    it('returns the result as data when asked', function()
+      local result = run('{a: [1 "two"]}', { value = true })
+
+      assert.are.equal(0, result.exit_code)
+      assert.are.same({ a = { 1, 'two' } }, result.value)
+      assert.is_nil(result.output)
+    end)
+
     it('returns no output by default', function()
       local result = run('"hidden"')
 
