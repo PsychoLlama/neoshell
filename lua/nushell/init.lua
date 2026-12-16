@@ -16,7 +16,8 @@ local REQUEST_KEY = '\u{E000}'
 --- @field idle boolean Whether nu is sitting at a prompt.
 --- @field queue nushell.Request[] Requests waiting to be sent.
 --- @field active? nushell.Request The request nu is running.
---- @field pending string Unparsed end of nu's output (a split event).
+--- @field pending string[] Unparsed end of nu's output (a split event), in
+--- the chunks it arrived in.
 
 --- @class nushell.RunOpts
 --- @field render? integer Render the result as text at this width.
@@ -176,8 +177,16 @@ end
 --- @param s nushell.Session
 --- @param chunk string
 local function feed(s, chunk)
-  local text = s.pending .. chunk
-  s.pending = ''
+  -- Large events span thousands of chunks. Only join them once the event
+  -- ends: rescanning the whole event for every chunk is quadratic.
+  local in_event = #s.pending > 0 and #s.pending[1] >= #OSC_PREFIX
+  table.insert(s.pending, chunk)
+  if in_event and not chunk:find('\7', 1, true) then
+    return
+  end
+
+  local text = table.concat(s.pending)
+  s.pending = {}
   local pos = 1
 
   local function capture(stop)
@@ -200,7 +209,9 @@ local function feed(s, chunk)
         end
       end
       capture(hold - 1)
-      s.pending = text:sub(hold)
+      if hold <= #text then
+        s.pending = { text:sub(hold) }
+      end
       return
     end
 
@@ -294,7 +305,7 @@ function M.start(opts)
     dir = dir,
     idle = false,
     queue = {},
-    pending = '',
+    pending = {},
   }
 
   session = s

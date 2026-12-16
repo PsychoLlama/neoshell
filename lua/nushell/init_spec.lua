@@ -257,6 +257,24 @@ describe('nushell', function()
       assert.are.equal(500000, #got)
     end)
 
+    it('reads large payloads in linear time', function()
+      local got
+      on('huge', function(data)
+        got = data
+      end)
+
+      -- Quadratic parsing takes far longer than this deadline.
+      send(
+        start_neoshell(),
+        "neoshell notify huge ('' | fill -c x -w 8000000)"
+      )
+
+      assert.is_true(vim.wait(5000, function()
+        return got ~= nil
+      end))
+      assert.are.equal(8000000, #got)
+    end)
+
     it('hides `neoshell` commands from interactive use', function()
       local session = start_ready()
 
